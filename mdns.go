@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
+	"sync"
 	"time"
 
 	"github.com/brutella/dnssd/log"
@@ -129,6 +131,8 @@ type mdnsConn struct {
 	udpConn4 *net.UDPConn
 	udpConn6 *net.UDPConn
 	ch       chan *Request
+
+	ipv4MulticastMu sync.Mutex
 }
 
 // NewMDNSConn returns a new mdns connection.
@@ -445,6 +449,16 @@ func (c *mdnsConn) writeMsgTo(m *dns.Msg, iface *net.Interface, addr *net.UDPAdd
 
 	if c.ipv4 != nil && addr.IP.To4() != nil {
 		if out, err := m.Pack(); err == nil {
+			if runtime.GOOS == "windows" && addr.IP.IsMulticast() {
+				// Windows ignores WriteTo's per-packet interface. Keep the socket-wide
+				// interface selection and multicast send together on this socket.
+				c.ipv4MulticastMu.Lock()
+				defer c.ipv4MulticastMu.Unlock()
+				if err := c.ipv4.SetMulticastInterface(iface); err != nil {
+					return fmt.Errorf("set IPv4 multicast interface: %w", err)
+				}
+			}
+
 			var ctrl *ipv4.ControlMessage
 			if iface != nil {
 				ctrl = &ipv4.ControlMessage{
