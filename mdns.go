@@ -429,16 +429,22 @@ func (c *mdnsConn) sendResponseTo(m *dns.Msg, iface *net.Interface, addr *net.UD
 }
 
 func (c *mdnsConn) writeMsg(m *dns.Msg, iface *net.Interface) error {
-	var err error
+	var ipv4Err, ipv6Err error
 	if c.ipv4 != nil {
-		err = c.writeMsgTo(m, iface, AddrIPv4LinkLocalMulticast)
+		ipv4Err = c.writeMsgTo(m, iface, AddrIPv4LinkLocalMulticast)
 	}
 
 	if c.ipv6 != nil {
-		err = c.writeMsgTo(m, iface, AddrIPv6LinkLocalMulticast)
+		ipv6Err = c.writeMsgTo(m, iface, AddrIPv6LinkLocalMulticast)
 	}
 
-	return err
+	if ipv4Err == nil {
+		return ipv6Err
+	}
+	if ipv6Err == nil {
+		return ipv4Err
+	}
+	return errors.Join(fmt.Errorf("send IPv4 multicast: %w", ipv4Err), fmt.Errorf("send IPv6 multicast: %w", ipv6Err))
 }
 
 func (c *mdnsConn) writeMsgTo(m *dns.Msg, iface *net.Interface, addr *net.UDPAddr) error {
