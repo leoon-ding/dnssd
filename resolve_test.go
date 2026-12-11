@@ -135,6 +135,16 @@ func TestResolveDoesNotReuseExpiredTXT(t *testing.T) {
 	}
 }
 
+type legacyResolveTestConn struct {
+	*lookupConn
+}
+
+// The resolver issues ordinary queries through SendQuery. For this test,
+// route them through the opt-in legacy socket while keeping multicast receive silent.
+func (c legacyResolveTestConn) SendQuery(q *Query) error {
+	return c.SendLegacyQuery(q)
+}
+
 // Exercise separate legacy transactions on actual UDP sockets, with multicast
 // receive deliberately disabled for the resolver.
 func TestLegacyResolveSplitUDP(t *testing.T) {
@@ -210,7 +220,7 @@ func TestLegacyResolveSplitUDP(t *testing.T) {
 			defer func() { cancel(); <-done }()
 			conn := addLegacyQueries(ctx, &forkConn{requests: make(chan *Request)})
 			defer conn.Close()
-			got, err := lookupInstance(ctx, instance, conn)
+			got, err := lookupInstance(ctx, instance, legacyResolveTestConn{conn})
 			if err != nil || got.Port != 1234 || got.Text["id"] != "split-peer" {
 				t.Fatalf("split UDP result: port=%d text=%v err=%v", got.Port, got.Text, err)
 			}
