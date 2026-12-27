@@ -382,7 +382,7 @@ func (s Service) Hostname() string {
 func (s *Service) SetHostname(hostname string) {
 	name, domain := parseHostname(hostname)
 
-	if domain == s.Domain {
+	if strings.EqualFold(domain, s.Domain) {
 		s.Host = name
 	}
 }
