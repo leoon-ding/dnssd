@@ -19,14 +19,23 @@ type browseRecord struct {
 	legacy                     bool
 	received, expires, refresh time.Time
 	stage                      int
+
+	// Immutable keys for the owned RR. TTL and the flush bit do not
+	// participate in identity, including when a reply renews the record.
+	identity, set string
+	owner, target string // interface-scoped names for PTR -> SRV -> address
 }
 type browseRecords struct {
 	service string
 	records map[string]*browseRecord
+
+	// Hosts referenced by the last snapshot, including services still
+	// waiting for an address. Metadata changes always rebuild this set.
+	snapshotHosts map[string]bool
 }
 
 func newBrowseRecords(service string) *browseRecords {
-	return &browseRecords{strings.ToLower(service), make(map[string]*browseRecord)}
+	return &browseRecords{service: strings.ToLower(service), records: make(map[string]*browseRecord)}
 }
 func rrSet(rr dns.RR, iface string) string {
 	h := rr.Header()
@@ -45,6 +54,26 @@ func rrIdentity(rr dns.RR, iface string, legacy bool) string {
 	}
 	return fmt.Sprintf("%s/%t/%s", iface, legacy, c.String())
 }
+
+// Keep early A/AAAA records until their TTL expires, but don't invalidate
+// the published view for hosts it doesn't use. A later PTR/SRV will pick
+// them up even if the address arrived in a separate packet.
+func (b *browseRecords) affectsSnapshot(r *browseRecord) bool {
+	switch r.rr.(type) {
+	case *dns.A, *dns.AAAA:
+		return b.snapshotHosts[r.owner]
+	}
+	return true
+}
+
+// A normal flush also checks legacy observations of the same wire data.
+func (r *browseRecord) normalIdentity() string {
+	if r.legacy {
+		return rrIdentity(r.rr, r.iface.Name, false)
+	}
+	return r.identity
+}
+
 func (r *browseRecord) schedule() {
 	if r.legacy || r.stage >= 4 {
 		r.refresh = time.Time{}
@@ -99,15 +128,14 @@ func (b *browseRecords) update(req *Request, now time.Time) bool {
 		}
 	}
 	changed := b.expire(now)
-	for _, old := range b.records {
-		if req.legacy != old.legacy && req.legacy {
-			continue
-		}
-		if flush[rrSet(old.rr, old.iface.Name)] && now.Sub(old.received) >= time.Second {
-			if _, present := accepted[rrIdentity(old.rr, old.iface.Name, req.legacy)]; !present && old.expires.After(now.Add(time.Second)) {
-				old.expires = now.Add(time.Second)
-				old.refresh = time.Time{}
-				changed = true
+	if len(flush) > 0 {
+		for _, old := range b.records {
+			if flush[old.set] && now.Sub(old.received) >= time.Second {
+				if _, present := accepted[old.normalIdentity()]; !present && old.expires.After(now.Add(time.Second)) {
+					old.expires = now.Add(time.Second)
+					old.refresh = time.Time{}
+					changed = changed || b.affectsSnapshot(old)
+				}
 			}
 		}
 	}
@@ -121,32 +149,44 @@ func (b *browseRecords) update(req *Request, now time.Time) bool {
 				if old := b.records[k]; old != nil && old.expires.After(now.Add(time.Second)) {
 					old.expires = now.Add(time.Second)
 					old.refresh = time.Time{}
-					changed = true
+					changed = changed || b.affectsSnapshot(old)
 				}
 			}
 			continue
 		}
+		set := rrSet(rr, req.iface.Name)
 		// Legacy has no cache-flush bit, but a new unique metadata answer replaces
 		// the previous observation rather than resurrecting it after expiry.
 		if req.legacy && (rr.Header().Rrtype == dns.TypeSRV || rr.Header().Rrtype == dns.TypeTXT) {
 			for k, old := range b.records {
-				if k != key && old.legacy && rrSet(old.rr, old.iface.Name) == rrSet(rr, req.iface.Name) {
+				if k != key && old.legacy && old.set == set {
 					delete(b.records, k)
 					changed = true
 				}
 			}
 		}
 
-		r := &browseRecord{rr: rr, iface: *req.iface, legacy: req.legacy, received: now, expires: now.Add(time.Duration(rr.Header().Ttl) * time.Second)}
+		scope := req.iface.Name + "/"
+		r := &browseRecord{
+			rr: rr, iface: *req.iface, legacy: req.legacy,
+			received: now, expires: now.Add(time.Duration(rr.Header().Ttl) * time.Second),
+			identity: key, set: set, owner: scope + strings.ToLower(rr.Header().Name),
+		}
+		switch v := rr.(type) {
+		case *dns.PTR:
+			r.target = scope + strings.ToLower(v.Ptr)
+		case *dns.SRV:
+			r.target = scope + strings.ToLower(v.Target)
+		}
 		r.schedule()
 		if old := b.records[key]; old == nil {
-			changed = true
+			changed = changed || b.affectsSnapshot(r)
 		} else if rr.Header().Rrtype == dns.TypeSRV || rr.Header().Rrtype == dns.TypeTXT {
 			// During flush grace multiple unique values may coexist. Refreshing an
 			// existing identity can make it the newest value, changing the public view.
 			for otherKey, other := range b.records {
 				if otherKey != key && other.legacy == req.legacy &&
-					rrSet(other.rr, other.iface.Name) == rrSet(rr, req.iface.Name) &&
+					other.set == set &&
 					now.Before(other.expires) && !other.received.Before(old.received) {
 					changed = true
 					break
@@ -162,7 +202,7 @@ func (b *browseRecords) expire(now time.Time) bool {
 	for key, r := range b.records {
 		if !now.Before(r.expires) {
 			delete(b.records, key)
-			changed = true
+			changed = changed || b.affectsSnapshot(r)
 		}
 	}
 	return changed
@@ -172,9 +212,9 @@ func (b *browseRecords) expire(now time.Time) bool {
 // supersedes only the identical legacy member, not the entire browse answer set.
 func normalPreferenceKey(r *browseRecord) string {
 	if r.rr.Header().Rrtype == dns.TypePTR {
-		return rrIdentity(r.rr, r.iface.Name, false)
+		return r.normalIdentity()
 	}
-	return rrSet(r.rr, r.iface.Name)
+	return r.set
 }
 
 // Normal unique RRsets and identical shared members take precedence over legacy.
@@ -193,15 +233,15 @@ func (b *browseRecords) selected(now time.Time) []*browseRecord {
 		}
 		switch r.rr.(type) {
 		case *dns.SRV, *dns.TXT:
-			key := rrSet(r.rr, r.iface.Name)
-			if prev := newest[key]; prev == nil || r.received.After(prev.received) || (r.received.Equal(prev.received) && rrIdentity(r.rr, r.iface.Name, r.legacy) < rrIdentity(prev.rr, prev.iface.Name, prev.legacy)) {
+			key := r.set
+			if prev := newest[key]; prev == nil || r.received.After(prev.received) || (r.received.Equal(prev.received) && r.identity < prev.identity) {
 				newest[key] = r
 			}
 		}
 	}
 	var result []*browseRecord
 	for _, r := range b.records {
-		if chosen := newest[rrSet(r.rr, r.iface.Name)]; chosen != nil && chosen != r {
+		if chosen := newest[r.set]; chosen != nil && chosen != r {
 			continue
 		}
 		if now.Before(r.expires) && (!r.legacy || !normal[normalPreferenceKey(r)]) {
@@ -209,7 +249,7 @@ func (b *browseRecords) selected(now time.Time) []*browseRecord {
 		}
 	}
 	sort.Slice(result, func(i, j int) bool {
-		return rrIdentity(result[i].rr, result[i].iface.Name, result[i].legacy) < rrIdentity(result[j].rr, result[j].iface.Name, result[j].legacy)
+		return result[i].identity < result[j].identity
 	})
 	return result
 }
@@ -219,13 +259,13 @@ func (b *browseRecords) active(now time.Time) map[*browseRecord]bool {
 	instances := map[string]bool{}
 	hosts := map[string]bool{}
 	for _, r := range b.records {
-		if p, ok := r.rr.(*dns.PTR); ok && !r.legacy && now.Before(r.expires) {
-			instances[r.iface.Name+"/"+strings.ToLower(p.Ptr)] = true
+		if _, ok := r.rr.(*dns.PTR); ok && !r.legacy && now.Before(r.expires) {
+			instances[r.target] = true
 		}
 	}
 	for _, r := range b.records {
-		if srv, ok := r.rr.(*dns.SRV); ok && !r.legacy && now.Before(r.expires) && instances[r.iface.Name+"/"+strings.ToLower(srv.Hdr.Name)] {
-			hosts[r.iface.Name+"/"+strings.ToLower(srv.Target)] = true
+		if _, ok := r.rr.(*dns.SRV); ok && !r.legacy && now.Before(r.expires) && instances[r.owner] {
+			hosts[r.target] = true
 		}
 	}
 	result := map[*browseRecord]bool{}
@@ -233,25 +273,29 @@ func (b *browseRecords) active(now time.Time) map[*browseRecord]bool {
 		if r.legacy || !now.Before(r.expires) {
 			continue
 		}
-		key := r.iface.Name + "/" + strings.ToLower(r.rr.Header().Name)
 		switch r.rr.(type) {
 		case *dns.PTR:
 			result[r] = true
 		case *dns.SRV, *dns.TXT:
-			result[r] = instances[key]
+			if instances[r.owner] {
+				result[r] = true
+			}
 		case *dns.A, *dns.AAAA:
-			result[r] = hosts[key]
+			if hosts[r.owner] {
+				result[r] = true
+			}
 		}
 	}
 	return result
 }
 func (b *browseRecords) snapshot(now time.Time) *Cache {
 	result := NewCache()
+	b.snapshotHosts = make(map[string]bool)
 	selected := b.selected(now)
 	metadata := map[string][]*browseRecord{}
 	addresses := map[string][]*browseRecord{}
 	for _, r := range selected {
-		key := r.iface.Name + "/" + strings.ToLower(r.rr.Header().Name)
+		key := r.owner
 		switch r.rr.(type) {
 		case *dns.SRV, *dns.TXT:
 			metadata[key] = append(metadata[key], r)
@@ -264,15 +308,19 @@ func (b *browseRecords) snapshot(now time.Time) *Cache {
 		if !ok {
 			continue
 		}
-		key := r.iface.Name + "/" + strings.ToLower(ptr.Ptr)
+		key := r.target
 		srv := newService(ptr.Ptr)
-		complete := false
+		host := ""
 		for _, m := range metadata[key] {
 			switch rr := m.rr.(type) {
 			case *dns.SRV:
 				srv.SetHostname(rr.Target)
 				srv.Port = int(rr.Port)
-				complete = true
+				// Use the same interface-scoped target as TTL renewal.
+				// SetHostname leaves Host empty for another domain.
+				if srv.Host != "" {
+					host = m.target
+				}
 			case *dns.TXT:
 				srv.Text = map[string]string{}
 				for _, t := range rr.Txt {
@@ -283,10 +331,11 @@ func (b *browseRecords) snapshot(now time.Time) *Cache {
 				}
 			}
 		}
-		if !complete {
+		if host == "" {
 			continue
 		}
-		for _, addr := range addresses[r.iface.Name+"/"+strings.ToLower(srv.Hostname())] {
+		b.snapshotHosts[host] = true
+		for _, addr := range addresses[host] {
 			switch rr := addr.rr.(type) {
 			case *dns.A:
 				srv.addIP(rr.A, &r.iface)

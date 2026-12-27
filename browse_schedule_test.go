@@ -364,3 +364,165 @@ func TestUniqueMetadataRescueUpdatesSnapshot(t *testing.T) {
 		})
 	}
 }
+
+func TestBrowseUnrelatedAddressesKeepRenewalDeadline(t *testing.T) {
+	records, peer, now := scheduleFixture()
+	records.snapshot(now)
+	s := newBrowseSchedule(now, BrowseOptions{Continuous: true})
+	s.discovery = time.Time{}
+	deadline := s.next(records, now)
+	for _, p := range browseNoise(peer.iface, 128) {
+		if records.update(p, now) {
+			t.Fatal("unrelated address invalidated snapshot")
+		}
+	}
+	// An address on a different interface cannot complete this service.
+	other := &Request{iface: &net.Interface{Name: "other"}, msg: &dns.Msg{Answer: []dns.RR{forkAddress("192.0.2.2", 2, true)}}}
+	if records.update(other, now) || records.expire(now.Add(2*time.Second)) {
+		t.Fatal("another link invalidated snapshot")
+	}
+	if got := s.next(records, now.Add(2*time.Second)); !got.Equal(deadline) {
+		t.Fatalf("renewal moved from %v to %v", deadline, got)
+	}
+	batches := s.queries(records, peer.iface, now.Add(99*time.Second))
+	if len(batches) != 1 || len(batches[0].msg.Question) != 4 {
+		t.Fatalf("expected only the peer's four renewals: %+v", batches)
+	}
+	renewed := now.Add(100 * time.Second)
+	if records.update(peer, renewed) {
+		t.Fatal("unchanged peer invalidated snapshot")
+	}
+	if records.expire(now.Add(120*time.Second)) || len(records.records) != 4 {
+		t.Fatal("expiry of unrelated addresses affected the renewed peer")
+	}
+	if got := s.next(records, now.Add(120*time.Second)); got.Before(renewed.Add(96*time.Second)) || got.After(renewed.Add(98400*time.Millisecond)) {
+		t.Fatalf("wrong deadline after renewal: %v", got)
+	}
+}
+
+func TestBrowseSnapshotFollowsAddressDependencies(t *testing.T) {
+	_, peer, now := scheduleFixture()
+	records := newBrowseRecords("_scm._tcp.local.")
+	send := func(at time.Duration, rrs ...dns.RR) bool {
+		return records.update(&Request{iface: peer.iface, msg: &dns.Msg{MsgHdr: dns.MsgHdr{Response: true}, Answer: rrs}}, now.Add(at))
+	}
+	check := func(at time.Duration, want ...net.IP) {
+		t.Helper()
+		services := records.snapshot(now.Add(at)).Services()
+		if len(services) != 1 || !slicesEqual(services[0].IPs, want) {
+			t.Fatalf("at %s: got %+v, want one peer with addresses %v", at, services, want)
+		}
+	}
+	if !send(0, peer.msg.Answer[:3]...) {
+		t.Fatal("initial metadata missed")
+	}
+	check(0)
+	if !send(time.Second, peer.msg.Answer[3]) {
+		t.Fatal("first address missed")
+	}
+	check(time.Second, net.ParseIP("192.0.2.1"))
+
+	// Cache the new host's address before the SRV switches over to it.
+	addr := &dns.AAAA{Hdr: dns.RR_Header{Name: "NEXT.local.", Rrtype: dns.TypeAAAA, Class: 0x8001, Ttl: 5}, AAAA: net.ParseIP("2001:db8::1")}
+	if send(2*time.Second, addr) {
+		t.Fatal("unreferenced host invalidated snapshot")
+	}
+	srv := dns.Copy(peer.msg.Answer[1]).(*dns.SRV)
+	srv.Target = "next.local."
+	srv.Hdr.Class |= 0x8000
+	if !send(3*time.Second, srv) {
+		t.Fatal("SRV switch missed")
+	}
+	check(3*time.Second, addr.AAAA)
+	if !records.expire(now.Add(4 * time.Second)) {
+		t.Fatal("old SRV did not expire after flush grace")
+	}
+	check(4*time.Second, addr.AAAA)
+	if send(5*time.Second, forkAddress("192.0.2.2", 120, true)) || records.expire(now.Add(6*time.Second)) {
+		t.Fatal("old host still invalidates snapshot")
+	}
+	if !records.expire(now.Add(7 * time.Second)) {
+		t.Fatal("active address expiry missed")
+	}
+	check(7 * time.Second)
+	if !send(8*time.Second, addr) {
+		t.Fatal("address recovery missed")
+	}
+	check(8*time.Second, addr.AAAA)
+}
+
+// A later address must complete the original service even if a case-only
+// SRV renewal is deduplicated and no other packet invalidates the snapshot.
+func TestBrowseMixedCaseSplitReply(t *testing.T) {
+	for _, tc := range []struct {
+		name, instance, target, ip string
+		repeatMetadata             bool
+		wantAdds                   int
+	}{
+		{"renewal with first address", "Peer._scm._tcp.local.", "peer.LOCAL.", "192.0.2.1", true, 1},
+		{"address alone", "Peer._scm._tcp.local.", "peer.LoCaL.", "2001:db8::1", false, 1},
+		{"mixed PTR domain", "Peer._scm._tcp.LOCAL.", "peer.local.", "192.0.2.1", false, 1},
+		{"different domain", "Peer._scm._tcp.local.", "peer.example.", "192.0.2.1", false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, peer, _ := scheduleFixture()
+			first := peer.msg.Copy()
+			first.Answer = first.Answer[:3]
+			first.Answer[0].(*dns.PTR).Ptr = tc.instance
+			first.Answer[1].(*dns.SRV).Target = tc.target
+			reply := peer.msg.Copy()
+			if !tc.repeatMetadata {
+				addr := forkAddress(tc.ip, 120, true)
+				addr.Header().Name = tc.target
+				reply.Answer = []dns.RR{addr}
+			}
+			conn := &forkConn{requests: make(chan *Request, 3)}
+			for _, m := range []*dns.Msg{first, reply, reply.Copy()} {
+				conn.requests <- &Request{iface: peer.iface, msg: m}
+			}
+			close(conn.requests)
+			var added []BrowseEntry
+			removed := 0
+			err := lookupType(context.Background(), "_scm._tcp.local.", conn,
+				func(e BrowseEntry) { added = append(added, e) },
+				func(BrowseEntry) { removed++ }, true, "no-such-interface")
+			if err != nil || len(added) != tc.wantAdds || removed != 0 {
+				t.Fatalf("err=%v added=%+v removed=%d, want %d adds and no removes", err, added, removed, tc.wantAdds)
+			}
+			if len(added) > 0 {
+				e := added[0]
+				if e.Host != "peer" || e.Name != "Peer" || e.Port != 1234 || e.IfaceName != peer.iface.Name || !slicesEqual(e.IPs, []net.IP{net.ParseIP(tc.ip)}) {
+					t.Fatalf("wrong peer: %+v", e)
+				}
+			}
+		})
+	}
+}
+
+func TestBrowseMixedCaseAddressRenewal(t *testing.T) {
+	_, peer, now := scheduleFixture()
+	records := newBrowseRecords("_scm._tcp.local.")
+	peer.msg.Answer[1].(*dns.SRV).Target = "Peer.LOCAL."
+	addr := peer.msg.Answer[3]
+	addr.Header().Ttl = 10
+	records.update(peer, now)
+	records.snapshot(now)
+	s := newBrowseSchedule(now, BrowseOptions{Continuous: true})
+	s.discovery = time.Time{}
+	at := now.Add(8200 * time.Millisecond)
+	batches := s.queries(records, peer.iface, at)
+	if len(batches) != 1 || len(batches[0].msg.Question) != 1 {
+		t.Fatalf("expected one renewal: %+v", batches)
+	}
+	q := batches[0].msg.Question[0]
+	if q.Qtype != dns.TypeA || q.Name != "peer.local." {
+		t.Fatalf("wrong renewal: %+v", q)
+	}
+	reply := &Request{iface: peer.iface, msg: &dns.Msg{MsgHdr: dns.MsgHdr{Response: true}, Answer: []dns.RR{addr}}}
+	if records.update(reply, at) || records.expire(now.Add(10*time.Second)) {
+		t.Fatal("renewed address invalidated the snapshot")
+	}
+	if !records.expire(at.Add(10 * time.Second)) {
+		t.Fatal("missed renewed address expiry")
+	}
+}

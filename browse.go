@@ -141,7 +141,7 @@ func browseWithOptions(ctx context.Context, service string, conn MDNSConn, add A
 	es := []*BrowseEntry{}
 	syncEntries := func() {
 		for _, srv := range cache.Services() {
-			if srv.ServiceName() != service {
+			if !strings.EqualFold(srv.ServiceName(), service) {
 				continue
 			}
 
@@ -191,7 +191,8 @@ func browseWithOptions(ctx context.Context, service string, conn MDNSConn, add A
 		for _, e := range es {
 			var found = false
 			for _, srv := range cache.Services() {
-				if srv.ServiceInstanceName() == e.ServiceInstanceName() && len(srv.ifaceIPs[e.IfaceName]) > 0 {
+				if srv.Name == e.Name && strings.EqualFold(srv.Type, e.Type) &&
+					strings.EqualFold(srv.Domain, e.Domain) && len(srv.ifaceIPs[e.IfaceName]) > 0 {
 					found = true
 					break
 				}
